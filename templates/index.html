@@ -1,0 +1,750 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Local Bird ID</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 1120px; margin: 18px auto; padding: 0 16px; background: #101418; color: #eef2f6; }
+    h1 { margin: 0 0 14px; font-size: 1.45rem; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    h3 { margin: 0 0 10px; font-size: 1rem; color: #b9cadb; }
+    .header-right { display: flex; align-items: center; gap: 10px; }
+    .grid { display: grid; grid-template-columns: 330px 1fr; gap: 18px; align-items: start; }
+    @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+    .card { background: #1a2026; border: 1px solid #2b3540; border-radius: 10px; padding: 14px; margin-bottom: 14px; }
+    label { display: block; font-size: 0.82rem; color: #9ab0c6; margin-top: 9px; }
+    input, select, textarea, button { width: 100%; margin-top: 4px; padding: 8px 10px; border-radius: 6px; border: 1px solid #374452; background: #0d1115; color: #eef2f6; font-size: 0.9rem; }
+    input[type="checkbox"] { width: auto; margin: 0 6px 0 0; }
+    button { background: #267a50; border: none; font-weight: 600; cursor: pointer; margin-top: 9px; }
+    button:hover { filter: brightness(1.08); }
+    button.secondary { background: #2e3844; }
+    button.warn { background: #8a5a19; }
+    button.danger { background: #7f2d2d; }
+    button.compact { width: auto; margin-top: 0; padding: 6px 11px; font-size: 0.8rem; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .inline-check { display: inline-flex; align-items: center; font-size: 0.82rem; color: #c7d6e5; margin: 0; cursor: pointer; }
+    #media-box { min-height: 410px; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #0a0d10; border-radius: 8px; overflow: hidden; padding: 10px; text-align: center; }
+    #media-box img, #media-box video { max-width: 100%; max-height: 520px; object-fit: contain; border-radius: 4px; }
+    #media-box audio { width: 92%; }
+    .status { font-size: 0.83rem; color: #9ab0c6; margin-top: 8px; white-space: pre-wrap; word-break: break-word; }
+    .err { color: #f08076; }
+    .ok { color: #6bd49c; }
+    .pill { display: inline-flex; align-items: center; gap: 6px; background: #24303c; border-radius: 99px; padding: 3px 9px; font-size: 0.78rem; margin: 2px; }
+    .pill button { width: auto; margin: 0; padding: 0 4px; background: transparent; color: #f08076; font-size: 0.85rem; }
+    .search-results { max-height: 160px; overflow-y: auto; border: 1px solid #2b3540; border-radius: 6px; margin-top: 4px; background: #0d1115; }
+    .search-item { padding: 6px 8px; cursor: pointer; font-size: 0.84rem; border-bottom: 1px solid #1e262e; }
+    .search-item:hover { background: #23303d; }
+    details summary { cursor: pointer; font-weight: 600; color: #b9cadb; }
+    a { color: #67c595; }
+    .quiz-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+    .auto-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .auto-controls select { width: auto; margin-top: 0; padding: 4px 8px; font-size: 0.8rem; }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>Local Bird ID</span>
+    <span class="header-right">
+      <span id="health-badge" style="font-size:0.8rem; color:#9ab0c6;">Checking status...</span>
+      <button class="danger compact" onclick="stopServer()" title="Cleanly stop the background server">Stop Server</button>
+    </span>
+  </h1>
+
+  <div class="grid">
+    <!-- Left Sidebar -->
+    <div>
+      <div class="card">
+        <h3>Quiz Source &amp; List</h3>
+        <label>Data Source
+          <select id="source-mode" onchange="onSourceModeChange()">
+            <option value="live">Live Macaulay Library (Browser)</option>
+            <option value="csv">Imported Macaulay CSVs (Offline-safe)</option>
+          </select>
+        </label>
+        <label>Active Bird List
+          <div class="row">
+            <select id="list-select"></select>
+            <button class="danger" style="width:74px; margin-top:4px;" onclick="deleteCurrentList()" title="Delete selected list">Del</button>
+          </div>
+        </label>
+
+        <h3 style="margin-top:14px;">Macaulay Filters</h3>
+        <label>Media Type
+          <select id="f-mediaType">
+            <option value="photo">Photo</option>
+            <option value="audio">Audio</option>
+            <option value="video">Video</option>
+          </select>
+        </label>
+        <label>Sort
+          <select id="f-sort">
+            <option value="rating_rank_desc">Best Quality</option>
+            <option value="upload_date_desc">Recently Uploaded</option>
+            <option value="obs_date_desc">Most Recent Observation</option>
+          </select>
+        </label>
+        <div id="live-filters">
+          <div class="row">
+            <label style="flex:1">Age
+              <select id="f-age">
+                <option value="">Any</option>
+                <option value="adult">Adult</option>
+                <option value="immature">Immature</option>
+                <option value="juvenile">Juvenile</option>
+              </select>
+            </label>
+            <label style="flex:1">Sex
+              <select id="f-sex">
+                <option value="">Any</option>
+                <option value="male">Male</option>
+                <option value="female">Female</option>
+              </select>
+            </label>
+          </div>
+          <label>Tag (e.g., flight, foraging, song, call)
+            <input id="f-tag" placeholder="Optional Macaulay tag" />
+          </label>
+          <label>Region / Hotspot (e.g., US-MA, L207351)
+            <input id="f-regionCode" placeholder="Optional eBird region code" />
+          </label>
+          <div class="row">
+            <label style="flex:1">Start Mo.<input id="f-beginMonth" type="number" min="1" max="12" placeholder="1-12" /></label>
+            <label style="flex:1">End Mo.<input id="f-endMonth" type="number" min="1" max="12" placeholder="1-12" /></label>
+          </div>
+          <label>Or Paste Any Macaulay Filter URL (overrides above)
+            <input id="f-customUrl" placeholder="https://media.ebird.org/catalog?..." />
+          </label>
+        </div>
+        <button onclick="nextBird()">Start / Next Bird</button>
+      </div>
+
+      <div class="card">
+        <details open>
+          <summary>Custom Lists &amp; Region Import</summary>
+          <label>List Name
+            <input id="new-list-name" placeholder="e.g., New England Warblers" />
+          </label>
+          <label>Search &amp; Add Any eBird Species
+            <input id="taxon-search" placeholder="Type common, scientific, family, or code..." oninput="searchSpecies()" />
+          </label>
+          <div id="taxon-results" class="search-results" style="display:none;"></div>
+          <div id="draft-pills" style="margin-top:6px;"></div>
+
+          <label>Or Paste Names (1 per line)
+            <textarea id="bulk-names" rows="3" placeholder="Blackburnian Warbler&#10;Setophaga ruticilla&#10;amerob"></textarea>
+          </label>
+          <button class="secondary" onclick="saveCustomList()">Save List</button>
+
+          <hr style="border-color:#2b3540; margin:12px 0;" />
+          <label>Auto-Import eBird Region / Hotspot (requires own API key)
+            <div class="row">
+              <input id="import-region-code" placeholder="US-MA or US-MA-015" />
+              <button class="secondary" style="width:90px; margin-top:4px;" onclick="importRegion()">Import</button>
+            </div>
+          </label>
+          <div id="list-status" class="status"></div>
+        </details>
+      </div>
+
+      <div class="card">
+        <details>
+          <summary>Tools, Browser Login &amp; CSV Import</summary>
+          <label>Optional eBird API Key (only needed for Region Auto-Import)
+            <div class="row">
+              <input id="api-key-input" type="password" placeholder="Optional — get free at ebird.org/api/keygen" />
+              <button class="secondary" style="width:76px; margin-top:4px;" onclick="saveApiKey()">Save</button>
+            </div>
+          </label>
+          <button class="warn" onclick="openBrowserLogin()">Open Browser to Sign In / Unblock</button>
+          <button class="secondary" onclick="runDiagnostics()">Run Live Diagnostics</button>
+          <button class="secondary" onclick="clearCache()">Clear Search Cache</button>
+
+          <hr style="border-color:#2b3540; margin:12px 0;" />
+          <label>Import Macaulay Catalog CSV Export
+            <input id="csv-file" type="file" accept=".csv" />
+          </label>
+          <div class="row">
+            <button class="secondary" onclick="uploadCsv()">Upload CSV</button>
+            <button class="danger" onclick="clearCsv()">Clear CSVs</button>
+          </div>
+          <div id="tools-status" class="status"></div>
+        </details>
+      </div>
+    </div>
+
+    <!-- Main Quiz Panel -->
+    <div class="card">
+      <div class="quiz-bar">
+        <span id="score" style="font-weight:600;">Score: 0 / 0 | Streak: 0</span>
+        <div class="auto-controls">
+          <label class="inline-check">
+            <input type="checkbox" id="auto-advance" checked onchange="savePrefs()" />
+            Auto-next on correct
+          </label>
+          <select id="auto-delay" onchange="savePrefs()" title="Delay before loading next bird">
+            <option value="400">0.4s</option>
+            <option value="1200" selected>1.2s</option>
+            <option value="2200">2.2s</option>
+          </select>
+        </div>
+      </div>
+      <div id="hint-text" style="color:#e3c173; font-size:0.86rem; min-height:1.1rem; margin-bottom:6px;"></div>
+
+      <div id="media-box">
+        <span style="color:#7d90a5;">Click "Start / Next Bird" to begin.</span>
+      </div>
+
+      <div class="row" style="margin-top:12px;">
+        <input id="guess-input" placeholder="Common/scientific name, 4-letter code (AMRO), or shorthand (rb wp)..." onkeydown="onGuessKey(event)" />
+        <button style="width:110px; margin-top:4px;" onclick="submitGuess(false)">Guess</button>
+      </div>
+      <div class="row">
+        <button class="secondary" onclick="getHint()">Hint (1–3)</button>
+        <button class="secondary" onclick="skipImage()" title="Pull a different image/audio of the same species">Skip Image</button>
+        <button onclick="nextBird()">Next Bird</button>
+      </div>
+      <div id="feedback" style="margin-top:14px;"></div>
+    </div>
+  </div>
+
+  <script>
+    let currentRoundId = null;
+    let correctCount = 0, totalCount = 0, streak = 0, roundClosed = false;
+    let draftSpecies = new Map();
+    let searchTimer = null;
+    let autoAdvanceTimer = null;
+
+    function loadPrefs() {
+      const savedAuto = localStorage.getItem("birdid_auto_advance");
+      const savedDelay = localStorage.getItem("birdid_auto_delay");
+      if (savedAuto !== null) document.getElementById("auto-advance").checked = savedAuto === "true";
+      if (savedDelay !== null) document.getElementById("auto-delay").value = savedDelay;
+    }
+
+    function savePrefs() {
+      localStorage.setItem("birdid_auto_advance", String(document.getElementById("auto-advance").checked));
+      localStorage.setItem("birdid_auto_delay", document.getElementById("auto-delay").value);
+    }
+
+    function cancelAutoAdvance() {
+      if (autoAdvanceTimer) {
+        clearTimeout(autoAdvanceTimer);
+        autoAdvanceTimer = null;
+      }
+    }
+
+    async function apiFetch(url, options = {}) {
+      let res;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          res = await fetch(url, options);
+          break;
+        } catch (err) {
+          if (attempt === 1) {
+            throw new Error("Cannot reach the Local Bird ID background server. Re-open the Local Bird ID app to restart it.");
+          }
+          await new Promise(r => setTimeout(r, 400));
+        }
+      }
+      const text = await res.text();
+      let data = {};
+      try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text || `HTTP ${res.status}` }; }
+      if (!res.ok) {
+        const err = new Error(data.error || `HTTP ${res.status}`);
+        err.data = data;
+        throw err;
+      }
+      return data;
+    }
+
+    function setBoxMessage(msg, isError = false, showLoginBtn = false) {
+      const box = document.getElementById("media-box");
+      const p = document.createElement("div");
+      p.className = isError ? "err" : "";
+      p.style.maxWidth = "560px";
+      p.textContent = msg;
+      box.replaceChildren(p);
+      if (showLoginBtn) {
+        const btn = document.createElement("button");
+        btn.className = "warn";
+        btn.style.width = "auto";
+        btn.textContent = "Open Browser to Sign In / Unblock";
+        btn.onclick = openBrowserLogin;
+        box.appendChild(btn);
+      }
+    }
+
+    async function refreshHealth() {
+      try {
+        const h = await apiFetch("/api/health");
+        const badge = document.getElementById("health-badge");
+        badge.textContent = h.ready
+          ? `Ready • Cache: ${h.searchCacheEntries} • CSV rows: ${h.csvPoolCount}`
+          : "Add an eBird API key in Tools to download species list";
+        badge.className = h.ready ? "ok" : "err";
+      } catch (e) {
+        const badge = document.getElementById("health-badge");
+        badge.textContent = "Server stopped";
+        badge.className = "err";
+      }
+    }
+
+    async function stopServer() {
+      cancelAutoAdvance();
+      try {
+        await apiFetch("/api/shutdown", { method: "POST" });
+        const badge = document.getElementById("health-badge");
+        badge.textContent = "Server stopped";
+        badge.className = "err";
+        setBoxMessage("Local Bird ID background server has been stopped cleanly. You can close this tab now.");
+      } catch (e) {
+        setBoxMessage("Server is already stopped.");
+      }
+    }
+
+    function onSourceModeChange() {
+      cancelAutoAdvance();
+      const isCsv = document.getElementById("source-mode").value === "csv";
+      document.getElementById("live-filters").style.display = isCsv ? "none" : "block";
+      loadLists();
+    }
+
+    async function loadLists() {
+      const sel = document.getElementById("list-select");
+      const prev = sel.value;
+      try {
+        const lists = await apiFetch("/api/lists");
+        sel.innerHTML = "";
+        if (document.getElementById("source-mode").value === "csv") {
+          const opt = document.createElement("option");
+          opt.value = "__ALL_CSV__";
+          opt.textContent = "All Birds in Imported CSVs";
+          sel.appendChild(opt);
+        }
+        for (const [name, birds] of Object.entries(lists)) {
+          const opt = document.createElement("option");
+          opt.value = name;
+          opt.textContent = `${name} (${birds.length})`;
+          sel.appendChild(opt);
+        }
+        if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
+      } catch (e) {
+        setBoxMessage(e.message, true);
+      }
+    }
+
+    function getFilters() {
+      return {
+        mediaType: document.getElementById("f-mediaType").value,
+        sort: document.getElementById("f-sort").value,
+        age: document.getElementById("f-age").value,
+        sex: document.getElementById("f-sex").value,
+        tag: document.getElementById("f-tag").value,
+        regionCode: document.getElementById("f-regionCode").value,
+        beginMonth: document.getElementById("f-beginMonth").value,
+        endMonth: document.getElementById("f-endMonth").value,
+        customUrl: document.getElementById("f-customUrl").value,
+      };
+    }
+
+    function renderMedia(mediaType, mediaUrl) {
+      const box = document.getElementById("media-box");
+      let el;
+      if (mediaType === "audio") {
+        el = document.createElement("audio");
+        el.controls = true;
+        el.autoplay = true;
+      } else if (mediaType === "video") {
+        el = document.createElement("video");
+        el.controls = true;
+        el.autoplay = true;
+      } else {
+        el = document.createElement("img");
+        el.alt = "Mystery bird";
+      }
+      el.src = mediaUrl;
+      el.onerror = () => setBoxMessage(
+        "Media file failed to load from Cornell CDN. Click 'Skip Image' for another photo or 'Next Bird' to move on.",
+        true
+      );
+      box.replaceChildren(el);
+    }
+
+    async function nextBird() {
+      cancelAutoAdvance();
+
+      const roundToReveal = (currentRoundId && !roundClosed) ? currentRoundId : null;
+      currentRoundId = null;
+      roundClosed = true;
+
+      if (roundToReveal) {
+        try {
+          const d = await apiFetch("/api/quiz/guess", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ roundId: roundToReveal, guess: "", reveal: true }),
+          });
+          if (d.answer) {
+            totalCount++;
+            streak = 0;
+            renderAnswer(document.getElementById("feedback"), "Skipped:", d.answer, false, "", false, true);
+            document.getElementById("score").textContent = `Score: ${correctCount} / ${totalCount} | Streak: ${streak}`;
+          }
+        } catch {}
+      }
+
+      setBoxMessage("Fetching bird media from Macaulay Library (first load per species takes a few seconds)...");
+      document.getElementById("hint-text").textContent = "";
+      document.getElementById("guess-input").value = "";
+
+      try {
+        const data = await apiFetch("/api/quiz/next", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sourceMode: document.getElementById("source-mode").value,
+            listName: document.getElementById("list-select").value,
+            filters: getFilters(),
+          }),
+        });
+        currentRoundId = data.roundId;
+        roundClosed = false;
+        renderMedia(data.mediaType, data.mediaUrl);
+        document.getElementById("guess-input").focus();
+        refreshHealth();
+      } catch (e) {
+        setBoxMessage(e.message, true, Boolean(e.data && e.data.needsBrowserAction));
+      }
+    }
+
+    async function skipImage() {
+      if (!currentRoundId || roundClosed) return;
+      const fb = document.getElementById("feedback");
+      try {
+        const data = await apiFetch("/api/quiz/skip-image", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ roundId: currentRoundId }),
+        });
+        renderMedia(data.mediaType, data.mediaUrl);
+        const span = document.createElement("span");
+        span.className = "status";
+        span.textContent = "Loaded a new image of the same species.";
+        fb.replaceChildren(span);
+        document.getElementById("guess-input").focus();
+      } catch (e) {
+        const span = document.createElement("span");
+        span.className = "err";
+        span.textContent = e.message;
+        fb.replaceChildren(span);
+      }
+    }
+
+    function onGuessKey(event) {
+      if (event.key !== "Enter") return;
+      if (roundClosed) nextBird();
+      else submitGuess(false);
+    }
+
+    async function getHint() {
+      if (!currentRoundId) return;
+      try {
+        const d = await apiFetch("/api/quiz/hint", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ roundId: currentRoundId }),
+        });
+        document.getElementById("hint-text").textContent = d.hint;
+      } catch (e) {
+        document.getElementById("hint-text").textContent = e.message;
+      }
+    }
+
+    async function submitGuess(reveal) {
+      if (!currentRoundId || roundClosed) return;
+      const guess = document.getElementById("guess-input").value;
+      const fb = document.getElementById("feedback");
+      try {
+        const d = await apiFetch("/api/quiz/guess", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ roundId: currentRoundId, guess, reveal }),
+        });
+        if (d.correct) {
+          roundClosed = true; correctCount++; totalCount++; streak++;
+          const autoOn = document.getElementById("auto-advance").checked;
+          const delayMs = parseInt(document.getElementById("auto-delay").value, 10) || 1200;
+          const note = d.matchKind && d.matchKind !== "exact" ? ` [accepted ${d.matchKind}]` : "";
+          renderAnswer(fb, "Correct!", d.answer, true, note, autoOn);
+          if (autoOn) {
+            cancelAutoAdvance();
+            autoAdvanceTimer = setTimeout(() => {
+              autoAdvanceTimer = null;
+              nextBird();
+            }, delayMs);
+          }
+        } else if (reveal) {
+          roundClosed = true; totalCount++; streak = 0;
+          renderAnswer(fb, "Revealed:", d.answer, false, "", false);
+        } else {
+          streak = 0;
+          const span = document.createElement("span");
+          span.className = "err";
+          span.textContent = "Not quite — try again, take a Hint, Skip Image, or click Next Bird to reveal.";
+          fb.replaceChildren(span);
+        }
+        document.getElementById("score").textContent = `Score: ${correctCount} / ${totalCount} | Streak: ${streak}`;
+      } catch (e) {
+        const span = document.createElement("span");
+        span.className = "err";
+        span.textContent = e.message;
+        fb.replaceChildren(span);
+      }
+    }
+
+    function renderAnswer(container, prefix, a, isGood, matchNote, willAutoAdvance, hideEnterPrompt = false) {
+      const wrap = document.createElement("div");
+      const title = document.createElement("div");
+      title.className = isGood ? "ok" : "";
+      const strong = document.createElement("strong");
+      strong.textContent = `${prefix} ${a.comName} `;
+      const em = document.createElement("em");
+      em.textContent = `(${a.sciName})`;
+      const fam = document.createTextNode((a.family ? ` — ${a.family}` : "") + matchNote);
+      title.append(strong, em, fam);
+
+      const meta = document.createElement("div");
+      meta.className = "status";
+      const bits = [`© ${a.photographer}`];
+      if (a.location) bits.push(a.location);
+      if (a.obsDate) bits.push(a.obsDate);
+      meta.append(document.createTextNode(bits.join(" • ") + " • "));
+      const link = document.createElement("a");
+      link.href = a.macaulayUrl;
+      link.target = "_blank";
+      link.rel = "noreferrer";
+      link.textContent = "View on Macaulay Library";
+      link.onclick = () => cancelAutoAdvance();
+      meta.append(link);
+
+      if (willAutoAdvance) {
+        meta.append(document.createTextNode("  •  Loading next bird... "));
+        const pauseBtn = document.createElement("button");
+        pauseBtn.className = "secondary compact";
+        pauseBtn.style.marginLeft = "6px";
+        pauseBtn.textContent = "Stay here";
+        pauseBtn.onclick = () => {
+          cancelAutoAdvance();
+          pauseBtn.textContent = "Paused (press Enter for next)";
+          pauseBtn.disabled = true;
+        };
+        meta.append(pauseBtn);
+      } else if (!hideEnterPrompt) {
+        meta.append(document.createTextNode("  (Press Enter for next bird)"));
+      }
+
+      wrap.append(title, meta);
+      container.replaceChildren(wrap);
+    }
+
+    function searchSpecies() {
+      clearTimeout(searchTimer);
+      const q = document.getElementById("taxon-search").value.trim();
+      const box = document.getElementById("taxon-results");
+      if (q.length < 2) { box.style.display = "none"; return; }
+      searchTimer = setTimeout(async () => {
+        try {
+          const items = await apiFetch(`/api/taxonomy/search?q=${encodeURIComponent(q)}`);
+          box.replaceChildren();
+          if (!items.length) { box.style.display = "none"; return; }
+          for (const it of items) {
+            const div = document.createElement("div");
+            div.className = "search-item";
+            div.textContent = `${it.comName} (${it.sciName}) [${it.speciesCode}]`;
+            div.onclick = () => {
+              draftSpecies.set(it.speciesCode, it.comName);
+              renderDraftPills();
+              document.getElementById("taxon-search").value = "";
+              box.style.display = "none";
+            };
+            box.appendChild(div);
+          }
+          box.style.display = "block";
+        } catch {}
+      }, 200);
+    }
+
+    function renderDraftPills() {
+      const box = document.getElementById("draft-pills");
+      box.replaceChildren();
+      for (const [code, name] of draftSpecies.entries()) {
+        const pill = document.createElement("span");
+        pill.className = "pill";
+        pill.textContent = name;
+        const x = document.createElement("button");
+        x.textContent = "×";
+        x.onclick = () => { draftSpecies.delete(code); renderDraftPills(); };
+        pill.appendChild(x);
+        box.appendChild(pill);
+      }
+    }
+
+    async function saveCustomList() {
+      const name = document.getElementById("new-list-name").value.trim();
+      const text = document.getElementById("bulk-names").value;
+      const status = document.getElementById("list-status");
+      try {
+        let codes = [...draftSpecies.keys()];
+        let unmatched = [];
+        if (text.trim()) {
+          const resolved = await apiFetch("/api/lists/resolve", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text }),
+          });
+          codes = [...new Set([...codes, ...resolved.codes])];
+          unmatched = resolved.unmatched;
+        }
+        const saved = await apiFetch("/api/lists", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, codes }),
+        });
+        status.className = "status ok";
+        status.textContent = `Saved "${name}" (${saved.count} species).` +
+          (unmatched.length ? ` Unmatched: ${unmatched.join(", ")}` : "");
+        draftSpecies.clear();
+        renderDraftPills();
+        document.getElementById("bulk-names").value = "";
+        await loadLists();
+        document.getElementById("list-select").value = name;
+      } catch (e) {
+        status.className = "status err";
+        status.textContent = e.message;
+      }
+    }
+
+    async function deleteCurrentList() {
+      const name = document.getElementById("list-select").value;
+      if (!name || name === "__ALL_CSV__") return;
+      if (!confirm(`Delete list "${name}"?`)) return;
+      try {
+        await apiFetch("/api/lists", {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+        });
+        await loadLists();
+      } catch (e) {
+        document.getElementById("list-status").textContent = e.message;
+      }
+    }
+
+    async function importRegion() {
+      const regionCode = document.getElementById("import-region-code").value.trim();
+      const listName = document.getElementById("new-list-name").value.trim() || `Region ${regionCode.toUpperCase()}`;
+      const status = document.getElementById("list-status");
+      status.className = "status";
+      status.textContent = "Fetching region species list from eBird...";
+      try {
+        const d = await apiFetch("/api/lists/import-region", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ regionCode, listName }),
+        });
+        status.className = "status ok";
+        status.textContent = `Imported "${d.name}" (${d.count} species).`;
+        await loadLists();
+        document.getElementById("list-select").value = d.name;
+      } catch (e) {
+        status.className = "status err";
+        status.textContent = e.message;
+      }
+    }
+
+    async function saveApiKey() {
+      const key = document.getElementById("api-key-input").value.trim();
+      const status = document.getElementById("tools-status");
+      status.className = "status";
+      status.textContent = "Saving key and loading eBird taxonomy...";
+      try {
+        const d = await apiFetch("/api/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ebirdApiKey: key }),
+        });
+        status.className = "status ok";
+        status.textContent = `Key saved. Loaded ${d.speciesCount} eBird species.`;
+        document.getElementById("api-key-input").value = "";
+        await refreshHealth();
+        await loadLists();
+      } catch (e) {
+        status.className = "status err";
+        status.textContent = e.message;
+      }
+    }
+
+    async function openBrowserLogin() {
+      const status = document.getElementById("tools-status");
+      status.className = "status";
+      status.textContent = "A browser window is opening. Sign into eBird (or pass any Cloudflare check), then CLOSE that browser window to save cookies.";
+      try {
+        await apiFetch("/api/browser/login", { method: "POST" });
+        status.className = "status ok";
+        status.textContent = "Browser session saved! Try clicking 'Start / Next Bird' now.";
+      } catch (e) {
+        status.className = "status err";
+        status.textContent = e.message;
+      }
+    }
+
+    async function runDiagnostics() {
+      const status = document.getElementById("tools-status");
+      status.className = "status";
+      status.textContent = "Running end-to-end test (taxonomy + Macaulay Library + Cornell CDN)...";
+      try {
+        const r = await apiFetch("/api/diagnostics");
+        status.textContent = `API Key: ${r.hasApiKey ? "Set" : "Not needed (using bundled taxonomy)"}\nTaxonomy: ${r.taxonomy}\nMacaulay: ${r.macaulay}\nCDN: ${r.cdn || "Skipped"}\nData Folder: ${r.dataDir}`;
+      } catch (e) {
+        status.className = "status err";
+        status.textContent = e.message;
+      }
+    }
+
+    async function clearCache() {
+      await apiFetch("/api/cache/clear", { method: "POST" });
+      document.getElementById("tools-status").textContent = "Search cache cleared.";
+      refreshHealth();
+    }
+
+    async function uploadCsv() {
+      const input = document.getElementById("csv-file");
+      const status = document.getElementById("tools-status");
+      if (!input.files.length) { status.textContent = "Choose a Macaulay .csv file first."; return; }
+      const form = new FormData();
+      form.append("file", input.files[0]);
+      status.textContent = "Importing CSV...";
+      try {
+        const d = await apiFetch("/api/csv/upload", { method: "POST", body: form });
+        status.className = "status ok";
+        status.textContent = `Imported ${d.imported} items (${d.skipped} skipped). Total CSV pool: ${d.totalInPool}. Switch Data Source to CSV mode to use them.`;
+        refreshHealth();
+      } catch (e) {
+        status.className = "status err";
+        status.textContent = e.message;
+      }
+    }
+
+    async function clearCsv() {
+      await apiFetch("/api/csv/clear", { method: "POST" });
+      document.getElementById("tools-status").textContent = "Imported CSV pool cleared.";
+      refreshHealth();
+    }
+
+    loadPrefs();
+    refreshHealth();
+    loadLists();
+  </script>
+</body>
+</html>

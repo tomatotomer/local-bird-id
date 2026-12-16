@@ -1,0 +1,20 @@
+# Never commit personal API keys, browser cookies, caches, or logs!
+data/
+.env
+*.log
+
+# Build artifacts & Python caches
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+.venv/
+venv/
+
+# Local Windows shortcuts / launchers
+*.lnk
+*.vbs
+launch_silent.pyw
+launch.bat
+.DS_Store

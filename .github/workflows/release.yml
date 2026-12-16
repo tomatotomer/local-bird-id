@@ -1,0 +1,139 @@
+name: Build & Publish Local Bird ID Releases
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: Windows (x64)
+            artifact_name: Local-Bird-ID-Windows.zip
+          - os: macos-15
+            label: macOS (Apple Silicon M1-M4)
+            artifact_name: Local-Bird-ID-macOS-AppleSilicon.zip
+          - os: macos-15-intel
+            label: macOS (Intel)
+            artifact_name: Local-Bird-ID-macOS-Intel.zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pyinstaller `
+            --noconfirm `
+            --clean `
+            --onedir `
+            --windowed `
+            --name "Local Bird ID" `
+            --collect-all playwright `
+            --add-data "templates;templates" `
+            --add-data "bundled_data;bundled_data" `
+            app.py
+
+      - name: Smoke-test Windows build
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python scripts/smoke_test_build.py "dist\Local Bird ID\Local Bird ID.exe"
+
+      - name: Package Windows ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\Local Bird ID" -DestinationPath "${{ matrix.artifact_name }}" -Force
+
+      - name: Build macOS .app bundle
+        if: runner.os == 'macOS'
+        run: |
+          pyinstaller \
+            --noconfirm \
+            --clean \
+            --onedir \
+            --windowed \
+            --name "Local Bird ID" \
+            --osx-bundle-identifier "com.localbirdid.app" \
+            --collect-all playwright \
+            --add-data "templates:templates" \
+            --add-data "bundled_data:bundled_data" \
+            app.py
+
+      - name: Smoke-test macOS build
+        if: runner.os == 'macOS'
+        run: |
+          python scripts/smoke_test_build.py "dist/Local Bird ID.app/Contents/MacOS/Local Bird ID"
+
+      - name: Package macOS ZIP (preserving symlinks & permissions)
+        if: runner.os == 'macOS'
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent "dist/Local Bird ID.app" "${{ matrix.artifact_name }}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_name }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Create GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*.zip
+          generate_release_notes: true
+          body: |
+            ## Download & Run (No Coding or Terminal Needed)
+
+            ### macOS
+            1. Download **`Local-Bird-ID-macOS-AppleSilicon.zip`** (for M1/M2/M3/M4 Macs — almost all Macs from 2020+) or **`Local-Bird-ID-macOS-Intel.zip`** (for older Intel Macs).
+            2. Double-click the ZIP to unzip it, then drag **`Local Bird ID.app`** into your **Applications** folder (or Desktop).
+            3. Double-click **`Local Bird ID.app`**.
+               - **First-time Apple Gatekeeper step:** Because this is a free indie app without a paid Apple developer certificate, macOS will block it on the first click. Click **Done** (or **OK**), open **System Settings -> Privacy & Security**, scroll down to Security, and click **Open Anyway**. After that, it opens normally with a single double-click.
+            4. Your browser will open automatically! Click **Stop Server** in the top-right corner when you're done.
+
+            ### Windows
+            1. Download **`Local-Bird-ID-Windows.zip`**.
+            2. Right-click the ZIP -> **Extract All...**
+            3. Open the extracted **`Local Bird ID`** folder and double-click **`Local Bird ID.exe`**.
+               - **First-time Windows SmartScreen step:** If a blue "Windows protected your PC" popup appears, click **More info -> Run anyway** once.
+            4. Your browser will open automatically! Click **Stop Server** in the top-right corner when you're done.
+
+            ### Notes
+            - **No eBird API key required** for searching species, making custom lists, or quizzing.
+            - **Browser:** Works immediately if you have Google Chrome or Microsoft Edge installed. On Safari-only Macs, the very first bird search automatically downloads a small Chromium engine in the background (one-time ~150 MB wait).
