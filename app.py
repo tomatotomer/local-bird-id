@@ -17,6 +17,7 @@ import unicodedata
 import urllib.request
 import uuid
 import webbrowser
+from collections import OrderedDict, deque
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse
 
@@ -95,6 +96,10 @@ else:
 DEFAULT_PORT = 5179
 CACHE_TTL_SECONDS = 24 * 3600
 MAX_ACTIVE_ROUNDS = 60
+PRELOAD_TARGET = 2
+MAX_CACHED_MEDIA_ITEM_BYTES = 8 * 1024 * 1024   # 8 MB cap per cached asset
+MAX_CACHED_MEDIA_TOTAL_BYTES = 24 * 1024 * 1024 # 24 MB total RAM cap
+MAX_CACHED_MEDIA_ITEMS = 12
 
 app = Flask(__name__, template_folder=str(RESOURCE_DIR / "templates"))
 
@@ -106,11 +111,14 @@ BY_SCI_NORM: dict[str, str] = {}
 SEARCH_CACHE: dict[str, dict] = {}
 CSV_POOL: list[dict] = []
 ACTIVE_PORT: int = DEFAULT_PORT
+DATA_REVISION: int = 0
+CURRENT_SPECIES_CODE: str | None = None
 
 _PW_QUEUE: queue.Queue = queue.Queue()
 _PW_THREAD: threading.Thread | None = None
 _PW_LOCK = threading.Lock()
 _CACHE_LOCK = threading.Lock()
+_STATE_LOCK = threading.Lock()
 _INSTALLING_BROWSER = False
 
 
@@ -120,6 +128,142 @@ class CloudflareBlockedError(RuntimeError):
 
 class LoginRequiredError(RuntimeError):
     pass
+
+
+class NoMatchingMediaError(RuntimeError):
+    pass
+
+
+class InvalidQuizRequestError(RuntimeError):
+    pass
+
+
+class ScrapeCancelledError(RuntimeError):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Bounded In-Memory Media Byte Cache (for instant spoiler-free playback)
+# ---------------------------------------------------------------------------
+
+class MediaByteCache:
+    """Thread-safe LRU cache holding prefetched photo/audio bytes within strict memory bounds."""
+
+    def __init__(self, max_items: int = MAX_CACHED_MEDIA_ITEMS, max_total_bytes: int = MAX_CACHED_MEDIA_TOTAL_BYTES):
+        self._lock = threading.Lock()
+        self._items: OrderedDict[tuple[str, str], tuple[bytes, str]] = OrderedDict()
+        self._total_bytes = 0
+        self._max_items = max_items
+        self._max_total_bytes = max_total_bytes
+
+    def get(self, asset_id: str, media_type: str) -> tuple[bytes, str] | None:
+        key = (str(asset_id), media_type)
+        with self._lock:
+            val = self._items.get(key)
+            if val is not None:
+                self._items.move_to_end(key)
+            return val
+
+    def put(self, asset_id: str, media_type: str, data: bytes, content_type: str) -> None:
+        if not data or len(data) > MAX_CACHED_MEDIA_ITEM_BYTES:
+            return
+        key = (str(asset_id), media_type)
+        with self._lock:
+            old = self._items.pop(key, None)
+            if old is not None:
+                self._total_bytes -= len(old[0])
+            self._items[key] = (data, content_type)
+            self._total_bytes += len(data)
+            while len(self._items) > self._max_items or self._total_bytes > self._max_total_bytes:
+                _, evicted = self._items.popitem(last=False)
+                self._total_bytes -= len(evicted[0])
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._total_bytes = 0
+
+
+MEDIA_CACHE = MediaByteCache()
+
+
+def _fetch_cdn_asset_bytes(asset: dict) -> tuple[bytes, str] | None:
+    """Download media bytes from Cornell CDN and store in MEDIA_CACHE when within size limit."""
+    asset_id = str(asset["assetId"])
+    mtype = asset.get("mediaType") or "photo"
+
+    cached = MEDIA_CACHE.get(asset_id, mtype)
+    if cached is not None:
+        return cached
+
+    if mtype == "audio":
+        suffixes = ["audio", ""]
+    elif mtype == "video":
+        suffixes = ["video", ""]
+    else:
+        suffixes = ["1200", "large", "640", ""]
+
+    req_headers = {"User-Agent": DESKTOP_UA}
+    for suffix in suffixes:
+        url = f"{CDN_BASE}/{asset_id}/{suffix}" if suffix else f"{CDN_BASE}/{asset_id}"
+        try:
+            with requests.get(url, headers=req_headers, timeout=25, stream=True) as upstream:
+                if upstream.status_code != 200:
+                    continue
+                ctype = upstream.headers.get("Content-Type", "application/octet-stream")
+                clen_hdr = upstream.headers.get("Content-Length")
+                if clen_hdr and clen_hdr.isdigit() and int(clen_hdr) > MAX_CACHED_MEDIA_ITEM_BYTES:
+                    # Valid asset, too large for RAM cache — let /api/media stream it directly
+                    return b"", ctype
+
+                buf = bytearray()
+                too_large = False
+                for chunk in upstream.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    buf.extend(chunk)
+                    if len(buf) > MAX_CACHED_MEDIA_ITEM_BYTES:
+                        too_large = True
+                        break
+
+                if too_large:
+                    return b"", ctype
+                if len(buf) > 200:
+                    raw = bytes(buf)
+                    MEDIA_CACHE.put(asset_id, mtype, raw, ctype)
+                    return raw, ctype
+        except requests.RequestException:
+            continue
+    return None
+
+
+def _parse_http_range(range_header: str, total_len: int) -> tuple[int, int] | None:
+    """Parse a single HTTP byte range header (RFC 9110) for cached audio/video seeking."""
+    if not range_header or not range_header.lower().startswith("bytes="):
+        return None
+    spec = range_header[6:].split(",", 1)[0].strip()
+    if "-" not in spec:
+        return None
+    start_s, end_s = spec.split("-", 1)
+    start_s, end_s = start_s.strip(), end_s.strip()
+    try:
+        if start_s == "":
+            suffix_len = int(end_s)
+            if suffix_len <= 0:
+                return None
+            start = max(0, total_len - suffix_len)
+            end = total_len - 1
+        else:
+            start = int(start_s)
+            end = int(end_s) if end_s else total_len - 1
+            if start < 0 or start >= total_len:
+                return None
+            end = min(end, total_len - 1)
+            if end < start:
+                return None
+        return start, end
+    except ValueError:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -603,6 +747,13 @@ def evaluate_guess(
 # Configuration, Bundled Taxonomy Seeding & Lists
 # ---------------------------------------------------------------------------
 
+def bump_data_revision() -> None:
+    global DATA_REVISION
+    with _STATE_LOCK:
+        DATA_REVISION += 1
+    PRELOAD_MANAGER.invalidate()
+
+
 def load_config() -> dict:
     if CONFIG_FILE.exists():
         try:
@@ -732,6 +883,7 @@ def load_lists() -> dict[str, list[str]]:
 
 def save_lists(lists: dict[str, list[str]]) -> None:
     LISTS_FILE.write_text(json.dumps(lists, indent=2), encoding="utf-8")
+    bump_data_revision()
 
 
 # ---------------------------------------------------------------------------
@@ -764,6 +916,8 @@ def clear_search_cache() -> None:
                 SEARCH_CACHE_FILE.unlink()
             except Exception:
                 pass
+    MEDIA_CACHE.clear()
+    bump_data_revision()
 
 
 # ---------------------------------------------------------------------------
@@ -841,6 +995,7 @@ def merge_into_csv_pool(new_items: list[dict]) -> int:
         by_id[item["assetId"]] = item
     CSV_POOL = list(by_id.values())
     CSV_POOL_FILE.write_text(json.dumps(CSV_POOL), encoding="utf-8")
+    bump_data_revision()
     return len(CSV_POOL)
 
 
@@ -951,7 +1106,6 @@ def _launch_persistent_browser(playwright_obj, headless: bool):
         ("Microsoft Edge", {"channel": "msedge"}),
     ]
 
-    # Extra macOS Chromium-based browsers (Brave / Arc / Chromium)
     if sys.platform == "darwin":
         for label, app_bin in (
             ("Brave Browser", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
@@ -969,7 +1123,6 @@ def _launch_persistent_browser(playwright_obj, headless: bool):
         except Exception as exc:
             errors.append(f"{label}: {exc}")
 
-    # Auto-install Playwright Chromium once (e.g., Mac user who only has Safari installed)
     try:
         _install_playwright_chromium_via_driver()
         ctx = playwright_obj.chromium.launch_persistent_context(**common_kwargs)
@@ -997,7 +1150,15 @@ def _is_cloudflare_challenge(html: str, title: str) -> bool:
     return any(m in hay for m in markers)
 
 
-def _scrape_macaulay_page(context, url: str, media_type: str) -> list[dict]:
+def _scrape_macaulay_page(
+    context,
+    url: str,
+    media_type: str,
+    cancel_event: threading.Event | None = None,
+) -> list[dict]:
+    if cancel_event is not None and cancel_event.is_set():
+        raise ScrapeCancelledError("Cancelled before navigation")
+
     page = context.new_page()
     try:
         def _route_filter(route):
@@ -1035,6 +1196,9 @@ def _scrape_macaulay_page(context, url: str, media_type: str) -> list[dict]:
 
         no_results_detected = False
         for tick in range(30):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ScrapeCancelledError("Cancelled during catalog wait")
+
             if captured:
                 page.wait_for_timeout(300)
                 break
@@ -1109,7 +1273,7 @@ def _pw_worker() -> None:
         from playwright.sync_api import sync_playwright
     except ImportError:
         while True:
-            cmd, _, _, reply_q = _PW_QUEUE.get()
+            cmd, _, _, _, reply_q = _PW_QUEUE.get()
             if cmd == "shutdown":
                 return
             if reply_q is not None:
@@ -1131,7 +1295,7 @@ def _pw_worker() -> None:
                 headless_ctx = None
 
         while True:
-            cmd, url, media_type, reply_q = _PW_QUEUE.get()
+            cmd, url, media_type, cancel_ev, reply_q = _PW_QUEUE.get()
             if cmd == "shutdown":
                 close_headless()
                 return
@@ -1158,18 +1322,21 @@ def _pw_worker() -> None:
                 continue
 
             if cmd == "fetch":
+                if cancel_ev is not None and cancel_ev.is_set():
+                    reply_q.put((None, ScrapeCancelledError("Cancelled before launch")))
+                    continue
                 try:
                     if headless_ctx is None:
                         headless_ctx = _launch_persistent_browser(p, headless=True)
                     try:
-                        assets = _scrape_macaulay_page(headless_ctx, url, media_type)
-                    except (CloudflareBlockedError, LoginRequiredError):
+                        assets = _scrape_macaulay_page(headless_ctx, url, media_type, cancel_ev)
+                    except (CloudflareBlockedError, LoginRequiredError, ScrapeCancelledError):
                         raise
                     except Exception:
                         logging.exception("Playwright scrape error; restarting browser context once")
                         close_headless()
                         headless_ctx = _launch_persistent_browser(p, headless=True)
-                        assets = _scrape_macaulay_page(headless_ctx, url, media_type)
+                        assets = _scrape_macaulay_page(headless_ctx, url, media_type, cancel_ev)
                     reply_q.put((assets, None))
                 except Exception as exc:
                     reply_q.put((None, exc))
@@ -1183,22 +1350,8 @@ def _ensure_pw_worker() -> None:
             _PW_THREAD.start()
 
 
-def _cleanup_on_exit() -> None:
-    if _PW_THREAD is not None and _PW_THREAD.is_alive():
-        _PW_QUEUE.put(("shutdown", None, None, None))
-        _PW_THREAD.join(timeout=3)
-    try:
-        if PORT_FILE.exists() and PORT_FILE.read_text(encoding="utf-8").strip() == str(ACTIVE_PORT):
-            PORT_FILE.unlink()
-    except Exception:
-        pass
-
-
-atexit.register(_cleanup_on_exit)
-
-
 # ---------------------------------------------------------------------------
-# Query Building & Live Fetch
+# Query Building, Live Fetch & Round Builder
 # ---------------------------------------------------------------------------
 
 def build_macaulay_url(taxon_code: str, filters: dict) -> tuple[str, str]:
@@ -1237,7 +1390,12 @@ def build_macaulay_url(taxon_code: str, filters: dict) -> tuple[str, str]:
     return f"https://media.ebird.org/catalog?{urlencode(params)}", media_type
 
 
-def fetch_macaulay_assets(taxon_code: str, filters: dict, bypass_cache: bool = False) -> list[dict]:
+def fetch_macaulay_assets(
+    taxon_code: str,
+    filters: dict,
+    bypass_cache: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> list[dict]:
     url, media_type = build_macaulay_url(taxon_code, filters)
 
     with _CACHE_LOCK:
@@ -1245,11 +1403,13 @@ def fetch_macaulay_assets(taxon_code: str, filters: dict, bypass_cache: bool = F
         if not bypass_cache and cached and (time.time() - cached.get("ts", 0) < CACHE_TTL_SECONDS):
             return cached.get("assets", [])
 
+    if cancel_event is not None and cancel_event.is_set():
+        raise ScrapeCancelledError("Cancelled before queueing")
+
     _ensure_pw_worker()
     reply_q: queue.Queue = queue.Queue()
-    _PW_QUEUE.put(("fetch", url, media_type, reply_q))
+    _PW_QUEUE.put(("fetch", url, media_type, cancel_event, reply_q))
     try:
-        # Generous timeout in case first run on a Safari-only Mac downloads Chromium
         assets, err = reply_q.get(timeout=260)
     except queue.Empty:
         raise RuntimeError("Macaulay Library search timed out.")
@@ -1262,6 +1422,341 @@ def fetch_macaulay_assets(taxon_code: str, filters: dict, bypass_cache: bool = F
             SEARCH_CACHE[url] = {"ts": time.time(), "assets": assets}
             _save_search_cache()
     return assets or []
+
+
+def _choose_working_asset(assets: list[dict], cancel_event: threading.Event | None = None) -> dict | None:
+    """Pick a random asset and prefetch its bytes into MEDIA_CACHE, trying up to 3 alternates if CDN fails."""
+    if not assets:
+        return None
+    sample = random.sample(assets, min(len(assets), 3))
+    for cand in sample:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ScrapeCancelledError("Cancelled during CDN prefetch")
+        if _fetch_cdn_asset_bytes(cand) is not None:
+            return cand
+    # Fall back to first candidate even if prefetch missed (proxy_media will retry)
+    return sample[0]
+
+
+def _prepare_round_data(
+    source_mode: str,
+    list_name: str,
+    filters: dict,
+    avoid_codes: set[str] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> dict:
+    """Build a complete round payload (species + verified prefetched asset) ready for instant display."""
+    load_taxonomy()
+    avoid = {c.lower() for c in (avoid_codes or set()) if c}
+    lists = load_lists()
+    codes = [c.lower() for c in lists.get(list_name, []) if c.lower() in BY_CODE]
+
+    if source_mode == "csv":
+        pool = load_csv_pool()
+        if not pool:
+            raise InvalidQuizRequestError(
+                "No Macaulay CSV data imported yet. Upload a CSV export in Tools first."
+            )
+        wanted_type = filters.get("mediaType") or ""
+        filtered = pool
+        if list_name != "__ALL_CSV__" and codes:
+            code_set = set(codes)
+            filtered = [p for p in filtered if p["speciesCode"] in code_set]
+        if wanted_type:
+            typed = [p for p in filtered if p["mediaType"] == wanted_type]
+            if typed:
+                filtered = typed
+        if not filtered:
+            raise NoMatchingMediaError("No imported CSV entries match the selected list/media type.")
+
+        by_sp: dict[str, list[dict]] = {}
+        for item in filtered:
+            by_sp.setdefault(item["speciesCode"], []).append(item)
+
+        sp_keys = list(by_sp.keys())
+        preferred = [c for c in sp_keys if c not in avoid]
+        code = random.choice(preferred if preferred else sp_keys)
+        species_assets = by_sp[code]
+        chosen = _choose_working_asset(species_assets, cancel_event)
+        active_codes_for_round = sp_keys
+    else:
+        if not codes:
+            raise InvalidQuizRequestError("Selected list is empty or not found.")
+
+        preferred = [c for c in codes if c not in avoid]
+        fallback = [c for c in codes if c in avoid]
+        random.shuffle(preferred)
+        random.shuffle(fallback)
+        ordered_candidates = (preferred + fallback)[:8]
+
+        chosen = None
+        code = None
+        species_assets: list[dict] = []
+
+        for cand in ordered_candidates:
+            if cancel_event is not None and cancel_event.is_set():
+                raise ScrapeCancelledError("Cancelled between species candidates")
+            assets = fetch_macaulay_assets(cand, filters, cancel_event=cancel_event)
+            if assets:
+                picked = _choose_working_asset(assets, cancel_event)
+                if picked is not None:
+                    chosen = picked
+                    code = cand
+                    species_assets = assets
+                    break
+
+        if not chosen or not code:
+            raise NoMatchingMediaError(
+                "No matching Macaulay Library media found for the tried species with these filters. Try relaxing one filter."
+            )
+        active_codes_for_round = codes
+
+    return {
+        "species": BY_CODE[code],
+        "speciesCode": code,
+        "asset": chosen,
+        "candidateAssets": species_assets,
+        "seenAssetIds": [chosen["assetId"]],
+        "hintLevel": 0,
+        "activeCodes": active_codes_for_round,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Background 2-Bird Preload Manager (In-Flight Sharing + Instant Invalidation)
+# ---------------------------------------------------------------------------
+
+def _make_query_signature(source_mode: str, list_name: str, filters: dict) -> tuple:
+    clean_filters = tuple(
+        sorted(
+            (k, str(filters.get(k) or "").strip())
+            for k in ("mediaType", "sort", "age", "sex", "tag", "regionCode", "beginMonth", "endMonth", "customUrl")
+        )
+    )
+    with _STATE_LOCK:
+        rev = DATA_REVISION
+    return (rev, source_mode or "live", list_name or "", clean_filters)
+
+
+class PreloadManager:
+    """Maintains a spoiler-free buffer of up to PRELOAD_TARGET ready birds for the active settings."""
+
+    def __init__(self, target_size: int = PRELOAD_TARGET):
+        self.target_size = target_size
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._signature: tuple | None = None
+        self._params: tuple[str, str, dict] | None = None
+        self._generation: int = 0
+        self._ready: deque[dict] = deque()
+        self._in_flight: bool = False
+        self._cancel_event: threading.Event | None = None
+        self._last_error: Exception | None = None
+        self._paused_on_error: bool = False
+        self._consecutive_errors: int = 0
+        self._shutdown: bool = False
+        self._thread: threading.Thread | None = None
+
+    def _ensure_thread_locked(self) -> None:
+        if self._shutdown:
+            return
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(target=self._run_loop, name="BirdPreloader", daemon=True)
+            self._thread.start()
+
+    def _switch_signature_locked(self, sig: tuple, source_mode: str, list_name: str, filters: dict) -> None:
+        if sig != self._signature:
+            self._generation += 1
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            self._signature = sig
+            self._params = (source_mode, list_name, dict(filters))
+            self._ready.clear()
+            self._last_error = None
+            self._paused_on_error = False
+            self._consecutive_errors = 0
+
+    def configure_and_warm(self, source_mode: str, list_name: str, filters: dict) -> dict:
+        """Start background preloading for the given settings without blocking the HTTP request."""
+        sig = _make_query_signature(source_mode, list_name, filters)
+        with self._cond:
+            self._switch_signature_locked(sig, source_mode, list_name, filters)
+            # If previously paused on a transient error, allow a fresh attempt on explicit warm request
+            self._paused_on_error = False
+            self._last_error = None
+            self._consecutive_errors = 0
+            self._ensure_thread_locked()
+            self._cond.notify_all()
+            return {
+                "readyCount": len(self._ready),
+                "targetCount": self.target_size,
+                "preloading": self._in_flight or len(self._ready) < self.target_size,
+            }
+
+    def get_next_round(self, source_mode: str, list_name: str, filters: dict) -> tuple[dict, int]:
+        """Return (round_data, remaining_buffered_count), sharing any in-flight preload if ready is empty."""
+        sig = _make_query_signature(source_mode, list_name, filters)
+        with self._cond:
+            self._switch_signature_locked(sig, source_mode, list_name, filters)
+
+            # Fast path: pop an already-preloaded bird and trigger top-up back to target_size
+            if self._ready:
+                item = self._ready.popleft()
+                self._paused_on_error = False
+                self._last_error = None
+                self._ensure_thread_locked()
+                self._cond.notify_all()
+                return item, len(self._ready)
+
+            # Buffer is empty: wake worker (unpausing any previous background error) and wait for its result
+            self._paused_on_error = False
+            self._last_error = None
+            self._consecutive_errors = 0
+            my_gen = self._generation
+            self._ensure_thread_locked()
+            self._cond.notify_all()
+
+            deadline = time.time() + 265
+            while not self._shutdown:
+                if self._generation != my_gen:
+                    # Settings changed mid-wait; caller's request is superseded
+                    raise RuntimeError("Filters or list changed while loading. Please click Next Bird again.")
+                if self._ready:
+                    item = self._ready.popleft()
+                    self._cond.notify_all()
+                    return item, len(self._ready)
+                if self._last_error is not None and not self._in_flight:
+                    err = self._last_error
+                    self._last_error = None
+                    raise err
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    raise RuntimeError("Timed out while loading the next bird.")
+                self._cond.wait(timeout=min(remaining, 0.5))
+
+            raise RuntimeError("Server is shutting down.")
+
+    def invalidate(self) -> None:
+        with self._cond:
+            self._generation += 1
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            self._ready.clear()
+            self._last_error = None
+            self._paused_on_error = False
+            self._consecutive_errors = 0
+            self._cond.notify_all()
+
+    def pause_and_invalidate(self) -> None:
+        """Cancel any active preload and pause background fetches (used before interactive login)."""
+        with self._cond:
+            self._generation += 1
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            self._ready.clear()
+            self._last_error = None
+            self._paused_on_error = True
+            self._cond.notify_all()
+
+    def status(self) -> dict:
+        with self._cond:
+            return {
+                "readyCount": len(self._ready),
+                "targetCount": self.target_size,
+                "preloading": self._in_flight,
+                "paused": self._paused_on_error,
+            }
+
+    def shutdown(self) -> None:
+        with self._cond:
+            self._shutdown = True
+            self._generation += 1
+            if self._cancel_event is not None:
+                self._cancel_event.set()
+            self._ready.clear()
+            self._cond.notify_all()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3)
+
+    def _run_loop(self) -> None:
+        while True:
+            with self._cond:
+                while (
+                    not self._shutdown
+                    and (
+                        self._params is None
+                        or self._paused_on_error
+                        or len(self._ready) >= self.target_size
+                    )
+                ):
+                    self._cond.wait(timeout=1.0)
+
+                if self._shutdown:
+                    return
+
+                gen = self._generation
+                source_mode, list_name, filters = self._params
+                avoid_codes = {item["speciesCode"] for item in self._ready}
+                if CURRENT_SPECIES_CODE:
+                    avoid_codes.add(CURRENT_SPECIES_CODE)
+
+                cancel_ev = threading.Event()
+                self._cancel_event = cancel_ev
+                self._in_flight = True
+
+            result = None
+            err: Exception | None = None
+            try:
+                result = _prepare_round_data(
+                    source_mode=source_mode,
+                    list_name=list_name,
+                    filters=filters,
+                    avoid_codes=avoid_codes,
+                    cancel_event=cancel_ev,
+                )
+            except ScrapeCancelledError:
+                err = None
+            except Exception as exc:
+                err = exc
+
+            with self._cond:
+                self._in_flight = False
+                if self._cancel_event is cancel_ev:
+                    self._cancel_event = None
+
+                if gen == self._generation and not self._shutdown:
+                    if result is not None:
+                        self._ready.append(result)
+                        self._last_error = None
+                        self._consecutive_errors = 0
+                    elif err is not None:
+                        self._last_error = err
+                        self._consecutive_errors += 1
+                        # Never hammer Macaulay in a background loop if blocked, login-walled, invalid, or failing repeatedly
+                        if (
+                            isinstance(err, (CloudflareBlockedError, LoginRequiredError, InvalidQuizRequestError, NoMatchingMediaError))
+                            or self._consecutive_errors >= 2
+                        ):
+                            self._paused_on_error = True
+                self._cond.notify_all()
+
+
+PRELOAD_MANAGER = PreloadManager(target_size=PRELOAD_TARGET)
+
+
+def _cleanup_on_exit() -> None:
+    PRELOAD_MANAGER.shutdown()
+    if _PW_THREAD is not None and _PW_THREAD.is_alive():
+        _PW_QUEUE.put(("shutdown", None, None, None, None))
+        _PW_THREAD.join(timeout=3)
+    try:
+        if PORT_FILE.exists() and PORT_FILE.read_text(encoding="utf-8").strip() == str(ACTIVE_PORT):
+            PORT_FILE.unlink()
+    except Exception:
+        pass
+
+
+atexit.register(_cleanup_on_exit)
 
 
 # ---------------------------------------------------------------------------
@@ -1284,6 +1779,7 @@ def index():
 @app.route("/api/health")
 def health():
     _seed_bundled_taxonomy()
+    pstat = PRELOAD_MANAGER.status()
     return jsonify({
         "app": "local-bird-id",
         "ok": True,
@@ -1293,6 +1789,9 @@ def health():
         "installingBrowser": _INSTALLING_BROWSER,
         "csvPoolCount": len(load_csv_pool()),
         "searchCacheEntries": len(SEARCH_CACHE),
+        "preloadReady": pstat["readyCount"],
+        "preloadTarget": pstat["targetCount"],
+        "preloading": pstat["preloading"],
         "dataDir": str(DATA_DIR),
     })
 
@@ -1322,6 +1821,7 @@ def config_route():
     save_config({"ebird_api_key": key})
     try:
         load_taxonomy(force_refresh=True)
+        bump_data_revision()
     except Exception as exc:
         return jsonify({"error": str(exc)}), 400
     return jsonify({"status": "saved", "speciesCount": len(TAXONOMY_CACHE)})
@@ -1329,12 +1829,14 @@ def config_route():
 
 @app.route("/api/browser/login", methods=["POST"])
 def interactive_browser_login():
+    PRELOAD_MANAGER.pause_and_invalidate()
     _ensure_pw_worker()
     reply_q: queue.Queue = queue.Queue()
     _PW_QUEUE.put((
         "interactive_login",
         "https://media.ebird.org/catalog?taxonCode=amerob&mediaType=photo&birdOnly=true&view=list",
         "photo",
+        None,
         reply_q,
     ))
     try:
@@ -1517,84 +2019,63 @@ def clear_csv_pool():
     CSV_POOL = []
     if CSV_POOL_FILE.exists():
         CSV_POOL_FILE.unlink()
+    bump_data_revision()
     return jsonify({"status": "cleared"})
+
+
+@app.route("/api/quiz/preload", methods=["POST"])
+def trigger_preload():
+    """Quietly warm up the 2-bird background buffer when the page loads or filters change."""
+    body = request.json or {}
+    source_mode = body.get("sourceMode") or "live"
+    list_name = body.get("listName") or ""
+    filters = body.get("filters") or {}
+
+    # Skip warming silently if taxonomy isn't available yet or CSV mode has no uploaded rows
+    _seed_bundled_taxonomy()
+    if not TAXONOMY_FILE.exists() and not get_ebird_api_key():
+        return jsonify({"readyCount": 0, "targetCount": PRELOAD_TARGET, "preloading": False})
+    if source_mode == "csv" and not load_csv_pool():
+        PRELOAD_MANAGER.invalidate()
+        return jsonify({"readyCount": 0, "targetCount": PRELOAD_TARGET, "preloading": False})
+
+    status = PRELOAD_MANAGER.configure_and_warm(source_mode, list_name, filters)
+    return jsonify(status)
 
 
 @app.route("/api/quiz/next", methods=["POST"])
 def next_question():
+    global CURRENT_SPECIES_CODE
     load_taxonomy()
     body = request.json or {}
     source_mode = body.get("sourceMode") or "live"
     list_name = body.get("listName") or ""
     filters = body.get("filters") or {}
 
-    lists = load_lists()
-    codes = [c.lower() for c in lists.get(list_name, []) if c.lower() in BY_CODE]
+    try:
+        round_data, remaining_buffered = PRELOAD_MANAGER.get_next_round(source_mode, list_name, filters)
+    except InvalidQuizRequestError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except NoMatchingMediaError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except (CloudflareBlockedError, LoginRequiredError) as exc:
+        return jsonify({"error": str(exc), "needsBrowserAction": True}), 503
+    except Exception as exc:
+        return jsonify({"error": f"Macaulay request failed: {exc}"}), 502
 
-    if source_mode == "csv":
-        pool = load_csv_pool()
-        if not pool:
-            return jsonify({"error": "No Macaulay CSV data imported yet. Upload a CSV export in Tools first."}), 400
-        wanted_type = filters.get("mediaType") or ""
-        filtered = pool
-        if list_name != "__ALL_CSV__" and codes:
-            code_set = set(codes)
-            filtered = [p for p in filtered if p["speciesCode"] in code_set]
-        if wanted_type:
-            typed = [p for p in filtered if p["mediaType"] == wanted_type]
-            if typed:
-                filtered = typed
-        if not filtered:
-            return jsonify({"error": "No imported CSV entries match the selected list/media type."}), 404
-        chosen = random.choice(filtered)
-        code = chosen["speciesCode"]
-        species_assets = [p for p in filtered if p["speciesCode"] == code]
-        active_codes_for_round = list({p["speciesCode"] for p in filtered})
-    else:
-        if not codes:
-            return jsonify({"error": "Selected list is empty or not found."}), 400
-
-        candidates = random.sample(codes, min(len(codes), 8))
-        chosen = None
-        code = None
-        species_assets = []
-        for cand in candidates:
-            try:
-                assets = fetch_macaulay_assets(cand, filters)
-            except (CloudflareBlockedError, LoginRequiredError) as exc:
-                return jsonify({"error": str(exc), "needsBrowserAction": True}), 503
-            except Exception as exc:
-                return jsonify({"error": f"Macaulay request failed: {exc}"}), 502
-
-            if assets:
-                chosen = random.choice(assets)
-                code = cand
-                species_assets = assets
-                break
-
-        if not chosen or not code:
-            return jsonify({
-                "error": "No matching Macaulay Library media found for the tried species with these filters. Try relaxing one filter."
-            }), 404
-        active_codes_for_round = codes
+    CURRENT_SPECIES_CODE = round_data["speciesCode"]
 
     if len(ACTIVE_ROUNDS) >= MAX_ACTIVE_ROUNDS:
         oldest_key = next(iter(ACTIVE_ROUNDS))
         ACTIVE_ROUNDS.pop(oldest_key, None)
 
     round_id = uuid.uuid4().hex
-    ACTIVE_ROUNDS[round_id] = {
-        "species": BY_CODE[code],
-        "asset": chosen,
-        "candidateAssets": species_assets,
-        "seenAssetIds": [chosen["assetId"]],
-        "hintLevel": 0,
-        "activeCodes": active_codes_for_round,
-    }
+    ACTIVE_ROUNDS[round_id] = round_data
     return jsonify({
         "roundId": round_id,
-        "mediaType": chosen["mediaType"],
+        "mediaType": round_data["asset"]["mediaType"],
         "mediaUrl": f"/api/media/{round_id}",
+        "bufferedReady": remaining_buffered,
     })
 
 
@@ -1624,7 +2105,7 @@ def skip_image():
             "error": "No other matching images are available for this species with the current filters."
         }), 404
 
-    chosen = random.choice(unseen)
+    chosen = _choose_working_asset(unseen)
     rnd["asset"] = chosen
     seen.append(chosen["assetId"])
 
@@ -1637,14 +2118,47 @@ def skip_image():
 
 @app.route("/api/media/<round_id>")
 def proxy_media(round_id: str):
-    """Serve photo/audio/video locally so the URL never leaks the species."""
+    """Serve photo/audio/video from local RAM cache first (with Range support), falling back to Cornell CDN."""
     rnd = ACTIVE_ROUNDS.get(round_id)
     if not rnd:
         return Response("Round not found", status=404)
 
-    asset_id = rnd["asset"]["assetId"]
-    mtype = rnd["asset"]["mediaType"]
+    asset_id = str(rnd["asset"]["assetId"])
+    mtype = rnd["asset"].get("mediaType") or "photo"
 
+    # 1. Serve instantly from prefetched RAM cache (supports HTTP 206 Range for Safari/Chrome audio & video)
+    cached = MEDIA_CACHE.get(asset_id, mtype)
+    if cached is not None:
+        raw_bytes, ctype = cached
+        total_len = len(raw_bytes)
+        range_hdr = request.headers.get("Range")
+        if range_hdr:
+            parsed = _parse_http_range(range_hdr, total_len)
+            if parsed is None:
+                return Response(
+                    status=416,
+                    headers={"Content-Range": f"bytes */{total_len}", "Cache-Control": "no-store"},
+                )
+            start, end = parsed
+            chunk = raw_bytes[start : end + 1]
+            return Response(
+                chunk,
+                status=206,
+                content_type=ctype,
+                headers={
+                    "Cache-Control": "no-store",
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes {start}-{end}/{total_len}",
+                },
+            )
+        return Response(
+            raw_bytes,
+            status=200,
+            content_type=ctype,
+            headers={"Cache-Control": "no-store", "Accept-Ranges": "bytes"},
+        )
+
+    # 2. Fallback: fetch from Cornell CDN directly (e.g., >8 MB video or cache eviction)
     if mtype == "audio":
         suffixes = ["audio", ""]
     elif mtype == "video":
@@ -1663,6 +2177,9 @@ def proxy_media(round_id: str):
             upstream = requests.get(url, headers=req_headers, timeout=25)
             last_resp = upstream
             if upstream.status_code in (200, 206) and len(upstream.content) > 200:
+                ctype = upstream.headers.get("Content-Type", "application/octet-stream")
+                if upstream.status_code == 200 and len(upstream.content) <= MAX_CACHED_MEDIA_ITEM_BYTES:
+                    MEDIA_CACHE.put(asset_id, mtype, upstream.content, ctype)
                 resp_headers = {"Cache-Control": "no-store"}
                 for h in ("Content-Range", "Accept-Ranges"):
                     if h in upstream.headers:
@@ -1670,7 +2187,7 @@ def proxy_media(round_id: str):
                 return Response(
                     upstream.content,
                     status=upstream.status_code,
-                    content_type=upstream.headers.get("Content-Type", "application/octet-stream"),
+                    content_type=ctype,
                     headers=resp_headers,
                 )
         except requests.RequestException:

@@ -19,19 +19,16 @@ Your web browser opens automatically with no terminal window. When you're finish
 
 ## Features
 
+- **2-bird background preloading:** Pre-fetches the next 2 birds and their photos/audio into local memory so moving between birds is nearly instant, with automatic buffer invalidation when filters or lists change
 - **Custom lists from any bird in eBird's world taxonomy** (searchable or bulk-pasteable)
 - **Full Macaulay Library filters** (photo/audio/video, quality sort, age, sex, tags, region, months, or paste any `media.ebird.org/catalog` filter URL)
 - **Forgiving answer matcher** (accepts minor typos, 4-letter banding codes like `AMRO`/`RTHA`, eBird 6-letter codes, and shorthands like `rb wp` or `yr warb`)
 - **Auto-advance on correct answer**, **Skip Image** (pull a different photo of the same bird), and **Next Bird** (automatically reveals the skipped bird)
 - **Offline-safe Macaulay CSV mode** (import exported catalog CSVs)
 
-## Publishing a New Release (Maintainer)
+## Publishing an Update via GitHub Web UI (No Terminal Needed)
 
-1. Copy your local cached `data/taxonomy.json` into `bundled_data/taxonomy.json` so friends don't need an eBird API key. (Never commit `data/` or `data/config.json`—`.gitignore` blocks them automatically.)
-2. Commit and push to GitHub.
-3. Tag a release to trigger automatic Windows + macOS builds:
-   ```bash
-   git tag v1.0.0
-   git push origin v1.0.0
-   ```
-   GitHub Actions builds all three ZIPs, runs an automated health smoke test on each OS, and publishes them under **Releases** in ~5–8 minutes.
+1. Open your repository on GitHub, click **Add file -> Upload files**, upload the updated `app.py` (and `README.md`), and click **Commit changes**.
+2. Click into the `templates` folder on GitHub, click **Add file -> Upload files**, upload the updated `index.html`, and click **Commit changes**.
+3. Go to **Releases -> Draft a new release -> Choose a tag**, enter a new version tag (e.g. `v1.1.0`), choose **Create new tag on publish**, and click **Publish release**.
+4. Wait ~5–8 minutes for GitHub Actions to build, smoke-test, and attach the new Windows and macOS ZIP downloads to that release automatically.
